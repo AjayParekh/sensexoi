@@ -136,13 +136,13 @@ with st.sidebar:
     st.markdown("---")
     st.subheader("Step 2: Strong Wall Filter")
     solid_ratio_thr = st.number_input("Solid Wall Ratio (x)", min_value=3.0, max_value=15.0, value=5.0, step=0.25)
-    min_wall_oi = st.number_input("Min Dominant OI for Valid Wall (Lakhs)", min_value=5.0, max_value=500.0, value=25.0, step=5.0)
+    min_wall_oi = st.number_input("Min Dominant OI for Valid Wall (Lakhs)", min_value=1.0, max_value=500.0, value=5.0, step=1.0)
 
     st.markdown("---")
     st.subheader("Step 3: Opinion & Rule Checks")
     step3_enabled = st.toggle("Enable Step 3 Opinion Checks", value=True)
     alert_min_ratio = st.number_input("Alert Min Ratio (x)", min_value=3.0, max_value=20.0, value=5.0, step=0.25)
-    alert_proximity_pts = st.number_input("Spot Proximity to Wall (pts)", min_value=5.0, max_value=500.0, value=100.0, step=10.0)
+    alert_proximity_pts = st.number_input("Spot Proximity to Wall (pts)", min_value=5.0, max_value=1000.0, value=150.0, step=10.0)
     req_oi_filter = st.checkbox("Require Min Wall OI (from Step 2)", value=True)
     req_proximity = st.checkbox("Require Spot Proximity Check", value=True)
 
@@ -232,12 +232,18 @@ s_chg, s_pct, s_stale = _resolve_delta("sensex", sensex_macro)
 fut_chg, fut_pct, fut_stale = _resolve_delta("fut", sensex_fut_macro)
 vix_chg, vix_pct, vix_stale = _resolve_delta("vix", vix_macro)
 
+valid_fut_ltp = (
+    sensex_fut_macro.price
+    if (sensex_fut_macro.price is not None and sensex_fut_macro.price > 0)
+    else None
+)
+
 context_snap = build_context_snapshot(
     expiry_str=selected_expiry,
     spot_price=spot_price,
     atm_strike=atm_strike,
     records=records,
-    fut_ltp=sensex_fut_macro.price,
+    fut_ltp=valid_fut_ltp,
     fut_oi=sensex_fut_macro.oi,
     vix_value=vix_macro.price,
 )
@@ -310,7 +316,7 @@ with col_right:
     cr_val, cr_col, cr_sub = _fmt_card(crude_macro, crude_macro.change, crude_macro.change_pct, False, invert_color=True)
     vix_val, vix_col, vix_sub = _fmt_card(vix_macro, vix_chg, vix_pct, vix_stale, invert_color=True)
 
-    basis_txt = f"{fut_basis_pts:+.1f} pts" if fut_basis_pts is not None else "N/A"
+    basis_txt = f"{fut_basis_pts:+.1f} pts" if (fut_basis_pts is not None and valid_fut_ltp is not None) else "N/A"
     fut_oi_txt = f"{sensex_fut_macro.oi / 100_000:.2f}L" if sensex_fut_macro.oi is not None else "N/A"
     dte_txt = f"{context_snap['dte']}D" if context_snap["dte"] is not None else "N/A"
 
