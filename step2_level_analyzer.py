@@ -5,13 +5,15 @@ LAKH_DIVISOR = 100_000.0
 
 def _find_strongest_wall(
     rows: List[Dict],
-    side: str,  # "PE" for support below spot, "CE" for resistance above spot
+    side: str,
     spot_price: float,
     solid_ratio_thr: float,
     min_wall_oi_lakhs: float,
-    pierce_pts: float = 10.0,
+    step: int = 50,
 ) -> Optional[Dict]:
     candidates: List[Dict] = []
+    spot_tol = max(25.0, float(step) * 0.5)
+    pierce_pts = max(10.0, float(step) * 0.25)
 
     for r in rows:
         strike = r["strike"]
@@ -21,7 +23,7 @@ def _find_strongest_wall(
         pe_chg = r["pe_chg_oi"]
 
         if side == "PE":
-            if strike > spot_price + 25 or pe_oi <= 0:
+            if strike > spot_price + spot_tol or pe_oi <= 0:
                 continue
             ratio = (pe_oi / ce_oi) if ce_oi > 0 else float("inf")
             if ratio < solid_ratio_thr or pe_oi < min_wall_oi_lakhs:
@@ -44,7 +46,7 @@ def _find_strongest_wall(
                 }
             )
         else:
-            if strike < spot_price - 25 or ce_oi <= 0:
+            if strike < spot_price - spot_tol or ce_oi <= 0:
                 continue
             ratio = (ce_oi / pe_oi) if pe_oi > 0 else float("inf")
             if ratio < solid_ratio_thr or ce_oi < min_wall_oi_lakhs:
@@ -96,8 +98,8 @@ def analyze_walls_only(
             }
         )
 
-    support_wall = _find_strongest_wall(rows, "PE", spot_price, solid_ratio_thr, min_wall_oi_lakhs)
-    resistance_wall = _find_strongest_wall(rows, "CE", spot_price, solid_ratio_thr, min_wall_oi_lakhs)
+    support_wall = _find_strongest_wall(rows, "PE", spot_price, solid_ratio_thr, min_wall_oi_lakhs, step=step)
+    resistance_wall = _find_strongest_wall(rows, "CE", spot_price, solid_ratio_thr, min_wall_oi_lakhs, step=step)
 
     if support_wall and resistance_wall:
         if support_wall["state"] == "BREAK / UNWIND" and resistance_wall["state"] != "BREAK / UNWIND":
