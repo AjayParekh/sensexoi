@@ -274,7 +274,7 @@ def evaluate_wall_alerts(
                         "oi_text": f"CRUDEOILM {cr_pct:+.2f}%",
                         "dist_text": "Macro",
                         "plan_text": (
-                            "INR & Crude bear Nifty, but FUT premium/low VIX warns of V-reversal & short covering."
+                            "INR & Crude bear SENSEX, but FUT premium/low VIX warns of V-reversal & short covering."
                             if squeeze_flag
                             else f"USD/INR >= {bear_fx:+.2f}% & CRUDEOILM >= {bear_cr:.2f}%; avoid chasing."
                         ),
@@ -308,7 +308,7 @@ def evaluate_wall_alerts(
                 {
                     "id": f"FUT_BASIS_{side_txt}",
                     "time": now_str,
-                    "direction": f"NIFTY FUT {side_txt} REGIME",
+                    "direction": f"SENSEX FUT {side_txt} REGIME",
                     "color": "#38bdf8" if float(basis) > 0 else "#f59e0b",
                     "strike": atm_strike,
                     "ratio_text": f"Basis {float(basis):+.1f} pts",
@@ -344,3 +344,4 @@ def evaluate_wall_alerts(
         alerts.append(gap_alert)
 
     return alerts
+```[cite: 8]
