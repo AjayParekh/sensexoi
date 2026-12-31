@@ -344,4 +344,3 @@ def evaluate_wall_alerts(
         alerts.append(gap_alert)
 
     return alerts
-```[cite: 8]
