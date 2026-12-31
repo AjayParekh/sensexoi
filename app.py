@@ -1,0 +1,416 @@
+from datetime import datetime
+from typing import Optional
+import pytz
+import streamlit as st
+from streamlit_autorefresh import st_autorefresh
+
+from context_signals import build_context_snapshot
+from data_fetcher import RAW_ACCESS_TOKEN, UpstoxFetchError, UpstoxSensexFetcher
+from dominance_engine import build_dominance_table
+from step2_level_analyzer import analyze_walls_only
+from step3_alert_engine import evaluate_wall_alerts
+from upstox_macro_fetcher import INDIA_VIX_KEY, fetch_upstox_market_snapshot, get_nearest_sensex_future
+
+IST = pytz.timezone("Asia/Kolkata")
+STRIKE_STEP = 100
+
+st.set_page_config(
+    page_title="SENSEX OI DOMINANCE",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
+
+st.markdown(
+    """
+    <style>
+        .block-container { max-width: 1440px; padding-top: 0.85rem; padding-bottom: 1.2rem; }
+        .header-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 0.25rem; }
+        .title-text { font-size: 1.2rem; font-weight: 800; letter-spacing: 0.03em; margin: 0; color: #111827; }
+        .live-badge { background-color: rgba(22, 163, 74, 0.18); color: #15803d; border: 1px solid rgba(21, 128, 61, 0.35); font-size: 0.78rem; font-weight: 700; padding: 0.22rem 0.65rem; border-radius: 999px; white-space: nowrap; }
+        .spot-price { font-size: 2.15rem; font-weight: 800; color: #15803d; line-height: 1.1; margin: 0.15rem 0 0.15rem 0; }
+        .spot-delta { font-size: 0.92rem; font-weight: 700; margin-bottom: 0.35rem; color: #374151; }
+        .meta-line { font-size: 0.8rem; color: #4b5563; margin-bottom: 0.6rem; }
+        .macro-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 0.55rem; }
+        .macro-card { background-color: #f9fafb; border: 1px solid #d1d5db; border-radius: 10px; padding: 8px 10px; color: #111827; }
+        .macro-label { font-size: 0.72rem; color: #4b5563; font-weight: 700; }
+        .macro-val { font-size: 0.98rem; font-weight: 800; margin-top: 2px; color: #111827; }
+        .macro-sub { font-size: 0.75rem; color: #374151; }
+        .step2-card { background-color: #f9fafb; border: 1px solid #d1d5db; border-radius: 12px; padding: 12px 14px; margin-top: 0.4rem; color: #111827; }
+        .step2-title { font-size: 0.76rem; font-weight: 700; letter-spacing: 0.04em; color: #374151; text-transform: uppercase; margin-bottom: 4px; }
+        .alert-card { background-color: #ffffff; border: 1px solid #d1d5db; border-left-width: 4px; border-radius: 10px; padding: 10px 12px; margin-top: 0.5rem; font-size: 0.84rem; color: #111827; }
+        .nowrap-tag { white-space: nowrap; }
+        @media (max-width: 768px) {
+            .block-container { padding-top: 0.55rem; padding-left: 0.65rem; padding-right: 0.65rem; }
+            .spot-price { font-size: 1.7rem; }
+            .macro-grid { grid-template-columns: 1fr; }
+            .title-text { font-size: 1.02rem; }
+        }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+@st.cache_resource
+def get_fetcher(token: str) -> UpstoxSensexFetcher:
+    return UpstoxSensexFetcher(access_token=token)
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def get_cached_expiries(token: str):
+    return get_fetcher(token).fetch_expiries()
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def get_cached_sensex_fut_contract():
+    try:
+        return get_nearest_sensex_future()
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=15, show_spinner=False)
+def get_cached_upstox_snapshot(
+    sensex_spot_rounded: float,
+    token: str,
+    fut_key: Optional[str],
+    usdinr_key: Optional[str],
+    vix_key: Optional[str],
+):
+    fut_meta = {"key": fut_key} if fut_key else None
+    return fetch_upstox_market_snapshot(
+        token=token,
+        sensex_spot_fallback=sensex_spot_rounded,
+        sensex_fut_contract=fut_meta,
+        usdinr_instrument_key=usdinr_key,
+        vix_instrument_key=vix_key,
+    )
+
+
+def _dom_color_css(side: str, strength: str) -> str:
+    if side == "Balanced" or strength in ("Neutral", "N/A", "Both Unwinding") or side == "Invalid":
+        return "color: #6b7280; font-weight: 600;"
+    if side == "PE":
+        return "color: #15803d; font-weight: 700;"
+    if side == "CE":
+        return "color: #b91c1c; font-weight: 700;"
+    return "font-weight: 600;"
+
+
+def style_dominance_table(df, meta_df):
+    def style_row(row):
+        meta = meta_df.iloc[row.name]
+        is_atm = bool(meta["is_atm"])
+        atm_bg = "background-color: rgba(250, 204, 21, 0.22); font-weight: 700;"
+        base_style = atm_bg if is_atm else ""
+        styles = [base_style] * len(row)
+        oi_css = _dom_color_css(meta["dominant_side"], meta["strength"])
+        chg_css = _dom_color_css(meta["chg_dominant_side"], meta["chg_strength"])
+        styles[5] = f"{base_style} {oi_css}".strip()
+        styles[6] = f"{base_style} {oi_css}".strip()
+        styles[7] = f"{base_style} {chg_css}".strip()
+        styles[8] = f"{base_style} {chg_css}".strip()
+        return styles
+
+    return df.style.apply(style_row, axis=1)
+
+
+if "step3_alert_history" not in st.session_state:
+    st.session_state.step3_alert_history = []
+if "step3_last_seen_ids" not in st.session_state:
+    st.session_state.step3_last_seen_ids = set()
+if "last_valid_deltas" not in st.session_state:
+    st.session_state.last_valid_deltas = {}
+
+with st.sidebar:
+    st.subheader("Step 1: Refresh & Token")
+    token_override = st.text_input("Token Override (Optional)", value="", type="password")
+    refresh_sec = st.number_input("Refresh Interval (sec)", min_value=2, max_value=120, value=5, step=1)
+    auto_refresh = st.toggle("Auto-Refresh", value=True)
+
+    st.markdown("---")
+    st.subheader("Upstox Optional Keys")
+    usdinr_key_input = st.text_input("USD/INR Instrument Key (Optional)", value="", placeholder="e.g. CDS_FO|...")
+    vix_key_input = st.text_input("India VIX Instrument Key", value=INDIA_VIX_KEY)
+
+    st.markdown("---")
+    st.subheader("Step 2: Strong Wall Filter")
+    solid_ratio_thr = st.number_input("Solid Wall Ratio (x)", min_value=3.0, max_value=15.0, value=5.0, step=0.25)
+    min_wall_oi = st.number_input("Min Dominant OI for Valid Wall (Lakhs)", min_value=5.0, max_value=500.0, value=25.0, step=5.0)
+
+    st.markdown("---")
+    st.subheader("Step 3: Opinion & Rule Checks")
+    step3_enabled = st.toggle("Enable Step 3 Opinion Checks", value=True)
+    alert_min_ratio = st.number_input("Alert Min Ratio (x)", min_value=3.0, max_value=20.0, value=5.0, step=0.25)
+    alert_proximity_pts = st.number_input("Spot Proximity to Wall (pts)", min_value=5.0, max_value=500.0, value=100.0, step=10.0)
+    req_oi_filter = st.checkbox("Require Min Wall OI (from Step 2)", value=True)
+    req_proximity = st.checkbox("Require Spot Proximity Check", value=True)
+
+    st.markdown("**Step 2 Wall Gap Alert (Step 3)**")
+    c_g1, c_g2 = st.columns(2)
+    wall_gap_min_pct = c_g1.number_input("Min Gap (%)", min_value=0.25, max_value=10.0, value=1.0, step=0.1)
+    wall_gap_extreme_pct = c_g2.number_input("Extreme Gap (%)", min_value=0.5, max_value=15.0, value=1.5, step=0.1)
+
+    st.markdown("**Macro Confluence Triggers (Step 3)**")
+    enable_macro_alert = st.checkbox("Enable USD/INR + CRUDEOILM Alert", value=True)
+    usdinr_bull_pct = st.number_input("USD/INR Bull Trigger (%)", min_value=-3.0, max_value=0.0, value=-0.33, step=0.01)
+    crude_bull_pct = st.number_input("CRUDEOILM Bull Trigger (%)", min_value=-10.0, max_value=0.0, value=-1.00, step=0.25)
+    enable_context_alert = st.checkbox("Enable Futures Basis & VIX Alerts", value=True)
+
+    st.markdown("**Opinion Premium Zones (Reference)**")
+    c_p1, c_p2 = st.columns(2)
+    primary_buy = c_p1.number_input("Next/OTM Zone ~", min_value=1.0, max_value=500.0, value=32.0, step=1.0)
+    primary_tgt = c_p2.number_input("Next/OTM Target ~", min_value=1.0, max_value=1000.0, value=100.0, step=5.0)
+    c_s1, c_s2 = st.columns(2)
+    sec_buy = c_s1.number_input("ITM/Near Zone ~", min_value=1.0, max_value=500.0, value=11.0, step=1.0)
+    sec_tgt = c_s2.number_input("ITM/Near Target ~", min_value=1.0, max_value=1000.0, value=50.0, step=5.0)
+    use_prem_filter = st.checkbox("Filter by Option LTP matching Zone", value=False)
+    prem_tol = st.number_input("LTP Zone Tolerance (±)", min_value=0.5, max_value=50.0, value=3.0, step=0.5)
+
+    if st.button("Clear Alert Log"):
+        st.session_state.step3_alert_history = []
+        st.session_state.step3_last_seen_ids = set()
+
+if auto_refresh:
+    st_autorefresh(interval=int(refresh_sec * 1000), key="sensex_oi_step3_refresh")
+
+active_token = token_override.strip() if token_override.strip() else RAW_ACCESS_TOKEN
+
+try:
+    expiries = get_cached_expiries(active_token)
+except UpstoxFetchError as err:
+    st.error(f"Expiry Fetch Error: {err}")
+    st.stop()
+
+col_left, col_right = st.columns([1.95, 1.0], gap="large")
+
+with col_right:
+    st.markdown(
+        '<div class="header-row"><div class="title-text">SENSEX OI DOMINANCE</div><div class="live-badge">Upstox Live</div></div>',
+        unsafe_allow_html=True,
+    )
+    selected_expiry = st.selectbox("Expiry", options=expiries, index=0)
+
+try:
+    spot_price, records = get_fetcher(active_token).fetch_option_chain_snapshot(selected_expiry)
+    atm_strike, display_df, meta_df = build_dominance_table(spot_price, records, step=STRIKE_STEP)
+    now_ist = datetime.now(IST).strftime("%H:%M:%S IST")
+except Exception as err:
+    st.error(f"Option Chain Error: {err}")
+    st.stop()
+
+fut_contract = get_cached_sensex_fut_contract()
+fut_key = fut_contract.get("key") if fut_contract else None
+macro_ctx = get_cached_upstox_snapshot(
+    sensex_spot_rounded=round(spot_price, 1),
+    token=active_token,
+    fut_key=fut_key,
+    usdinr_key=usdinr_key_input.strip() or None,
+    vix_key=vix_key_input.strip() or None,
+)
+
+sensex_macro = macro_ctx["sensex"]
+sensex_fut_macro = macro_ctx["sensex_fut"]
+fx_macro = macro_ctx["usdinr"]
+crude_macro = macro_ctx["crude"]
+vix_macro = macro_ctx["vix"]
+fut_basis_pts = macro_ctx["fut_basis_pts"]
+
+
+def _resolve_delta(key: str, snap):
+    chg, pct = snap.change, snap.change_pct
+    if chg is not None and pct is not None and not (chg == 0 and pct == 0):
+        st.session_state.last_valid_deltas[key] = (chg, pct, False)
+        return chg, pct, False
+    cached = st.session_state.last_valid_deltas.get(key)
+    if cached:
+        return cached[0], cached[1], True
+    return chg, pct, False
+
+
+s_chg, s_pct, s_stale = _resolve_delta("sensex", sensex_macro)
+fut_chg, fut_pct, fut_stale = _resolve_delta("fut", sensex_fut_macro)
+vix_chg, vix_pct, vix_stale = _resolve_delta("vix", vix_macro)
+
+context_snap = build_context_snapshot(
+    expiry_str=selected_expiry,
+    spot_price=spot_price,
+    atm_strike=atm_strike,
+    records=records,
+    fut_ltp=sensex_fut_macro.price,
+    fut_oi=sensex_fut_macro.oi,
+    vix_value=vix_macro.price,
+)
+
+step2 = analyze_walls_only(
+    spot_price=spot_price,
+    option_chain_records=records,
+    atm_strike=atm_strike,
+    step=STRIKE_STEP,
+    solid_ratio_thr=solid_ratio_thr,
+    min_wall_oi_lakhs=min_wall_oi,
+)
+
+active_alerts = []
+if step3_enabled:
+    active_alerts = evaluate_wall_alerts(
+        spot_price=spot_price,
+        option_chain_records=records,
+        atm_strike=atm_strike,
+        step=STRIKE_STEP,
+        min_ratio=alert_min_ratio,
+        min_wall_oi_lakhs=min_wall_oi,
+        proximity_pts=alert_proximity_pts,
+        require_oi_filter=req_oi_filter,
+        require_proximity=req_proximity,
+        primary_buy_zone=primary_buy,
+        primary_target_zone=primary_tgt,
+        secondary_buy_zone=sec_buy,
+        secondary_target_zone=sec_tgt,
+        use_premium_filter=use_prem_filter,
+        premium_tolerance=prem_tol,
+        macro_context=macro_ctx,
+        enable_macro_alert=enable_macro_alert,
+        usdinr_bull_pct=usdinr_bull_pct,
+        crude_bull_pct=crude_bull_pct,
+        context_snapshot=context_snap,
+        enable_context_alert=enable_context_alert,
+        support_wall=step2["support_wall"],
+        resistance_wall=step2["resistance_wall"],
+        wall_gap_min_pct=wall_gap_min_pct,
+        wall_gap_extreme_pct=wall_gap_extreme_pct,
+    )
+    for al in active_alerts:
+        if al["id"] not in st.session_state.step3_last_seen_ids:
+            st.session_state.step3_last_seen_ids.add(al["id"])
+            st.session_state.step3_alert_history.append(al)
+
+with col_right:
+    s_color = "#15803d" if (s_chg or 0) >= 0 else "#b91c1c"
+    if s_chg is not None and s_pct is not None:
+        stale_tag = " (last)" if s_stale else ""
+        delta_html = f'<div class="spot-delta" style="color:{s_color};">{s_chg:+.2f} ({s_pct:+.2f}%){stale_tag}</div>'
+    else:
+        delta_html = '<div class="spot-delta">Change: N/A</div>'
+
+    def _fmt_card(snap, chg, pct, is_stale, invert_color=False):
+        if snap.price is None:
+            return "N/A", "#4b5563", ""
+        if pct is None:
+            color = "#111827"
+        elif invert_color:
+            color = "#15803d" if pct < 0 else ("#b91c1c" if pct > 0 else "#111827")
+        else:
+            color = "#15803d" if pct > 0 else ("#b91c1c" if pct < 0 else "#111827")
+        sub = f"{chg:+.2f} ({pct:+.2f}%){' · last' if is_stale else ''}" if (chg is not None and pct is not None) else ""
+        return f"{snap.price:,.2f}", color, sub
+
+    fut_val, fut_col, fut_sub = _fmt_card(sensex_fut_macro, fut_chg, fut_pct, fut_stale)
+    fx_val, fx_col, fx_sub = _fmt_card(fx_macro, fx_macro.change, fx_macro.change_pct, False, invert_color=True)
+    cr_val, cr_col, cr_sub = _fmt_card(crude_macro, crude_macro.change, crude_macro.change_pct, False, invert_color=True)
+    vix_val, vix_col, vix_sub = _fmt_card(vix_macro, vix_chg, vix_pct, vix_stale, invert_color=True)
+
+    basis_txt = f"{fut_basis_pts:+.1f} pts" if fut_basis_pts is not None else "N/A"
+    fut_oi_txt = f"{sensex_fut_macro.oi / 100_000:.2f}L" if sensex_fut_macro.oi is not None else "N/A"
+    dte_txt = f"{context_snap['dte']}D" if context_snap["dte"] is not None else "N/A"
+
+    st.markdown(f'<div class="spot-price" style="color:{s_color};">{spot_price:,.2f}</div>', unsafe_allow_html=True)
+    st.markdown(delta_html, unsafe_allow_html=True)
+    st.markdown(
+        f'<div class="meta-line">Expiry: <b>{selected_expiry}</b> ({dte_txt}) · ATM: <b>{atm_strike:,}</b> · FUT Basis: <b>{basis_txt}</b> · {now_ist}</div>',
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        f"""
+        <div class="macro-grid">
+            <div class="macro-card">
+                <div class="macro-label">{sensex_fut_macro.label}</div>
+                <div class="macro-val" style="color:{fut_col};">{fut_val}</div>
+                <div class="macro-sub">{fut_sub} · OI {fut_oi_txt}</div>
+            </div>
+            <div class="macro-card">
+                <div class="macro-label">{crude_macro.label}</div>
+                <div class="macro-val" style="color:{cr_col};">{cr_val}</div>
+                <div class="macro-sub">{cr_sub}</div>
+            </div>
+            <div class="macro-card">
+                <div class="macro-label">{fx_macro.label}</div>
+                <div class="macro-val" style="color:{fx_col};">{fx_val}</div>
+                <div class="macro-sub">{fx_sub or 'Fallback'}</div>
+            </div>
+            <div class="macro-card">
+                <div class="macro-label">{vix_macro.label}</div>
+                <div class="macro-val" style="color:{vix_col};">{vix_val}</div>
+                <div class="macro-sub">{vix_sub or 'Upstox VIX'}</div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    sup = step2["support_wall"]
+    res = step2["resistance_wall"]
+    sup_text = (
+        f"{sup['strike']:,} ({sup['ratio']:.2f}x PE · {sup['pe_oi']:.1f}L · Δ{sup['chg_oi']:+.1f}L · {sup['state']})"
+        if sup
+        else f"None ≥ {min_wall_oi:.0f}L"
+    )
+    res_text = (
+        f"{res['strike']:,} ({res['ratio']:.2f}x CE · {res['ce_oi']:.1f}L · Δ{res['chg_oi']:+.1f}L · {res['state']})"
+        if res
+        else f"None ≥ {min_wall_oi:.0f}L"
+    )
+
+    st.markdown(
+        f"""
+        <div class="step2-card">
+            <div class="step2-title">Step 2 · Strong Walls &amp; State</div>
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
+                <span style="font-size:1.05rem; font-weight:800; color:{step2['bias_color']};">{step2['bias_label']}</span>
+                <span class="nowrap-tag" style="font-size:0.78rem; color:#4b5563;">Min OI: {min_wall_oi:.0f}L</span>
+            </div>
+            <div style="margin-top:8px; font-size:0.86rem; line-height:1.55;">
+                <div>🟢 <b>Support Wall:</b> {sup_text}</div>
+                <div>🔴 <b>Resistance Wall:</b> {res_text}</div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    if step3_enabled:
+        st.markdown('<div class="step2-title" style="margin-top:12px;">Step 3 · Opinion &amp; Rule Alerts</div>', unsafe_allow_html=True)
+        if active_alerts:
+            for al in active_alerts:
+                st.markdown(
+                    f"""
+                    <div class="alert-card" style="border-left-color:{al['color']};">
+                        <div style="font-weight:800; color:{al['color']};">{al['direction']} @ {al['strike']:,} ({al['ratio_text']} · {al['oi_text']})</div>
+                        <div style="margin-top:3px; color:#374151;">Distance: <b>{al['dist_text']}</b> · {al['time']}</div>
+                        <div style="margin-top:4px; font-size:0.8rem; color:#111827;">{al['plan_text']}</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+        else:
+            st.caption(f"No Step 3 opinion triggers matching ≥ {alert_min_ratio:.2f}x within {alert_proximity_pts:.0f} pts.")
+
+    st.markdown(
+        """
+        <div class="step2-card" style="margin-top: 12px; opacity: 0.85;">
+            <div class="step2-title">Step 4 · Decision Engine</div>
+            <div style="font-size:1.05rem; font-weight:700;">N/A — Paused for discipline &amp; tuning</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+with col_left:
+    st.dataframe(style_dominance_table(display_df, meta_df), use_container_width=True, hide_index=True, height=430)
+    if step3_enabled and st.session_state.step3_alert_history:
+        with st.expander(f"Session Alert Log ({len(st.session_state.step3_alert_history)})", expanded=False):
+            for item in reversed(st.session_state.step3_alert_history[-25:]):
+                st.markdown(
+                    f"**{item['time']}** — `{item['direction']}` @ **{item['strike']:,}** "
+                    f"({item['ratio_text']}, {item['oi_text']}) · {item['plan_text']}"
+                )
